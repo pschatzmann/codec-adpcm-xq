@@ -3,7 +3,7 @@
 ////////////////////////////////////////////////////////////////////////////
 //                           **** ADPCM-XQ ****                           //
 //                  Xtreme Quality ADPCM Encoder/Decoder                  //
-//                    Copyright (c) 2022 David Bryant.                    //
+//                    Copyright (c) 2024 David Bryant.                    //
 //                          All Rights Reserved.                          //
 //      Distributed under the BSD Software License (see license.txt)      //
 ////////////////////////////////////////////////////////////////////////////
@@ -12,6 +12,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <ctype.h>
+#include <math.h>
 
 #include "adpcm-lib.h"
 
@@ -21,34 +22,42 @@
 #define IS_BIG_ENDIAN (*(uint16_t *)"\0\xff" < 0x0100)
 
 static const char *sign_on = "\n"
-" ADPCM-XQ   Xtreme Quality IMA-ADPCM WAV Encoder / Decoder   Version 0.4\n"
-" Copyright (c) 2022 David Bryant. All Rights Reserved.\n\n";
+" ADPCM-XQ   Xtreme Quality IMA-ADPCM WAV Encoder / Decoder   Version 0.5\n"
+" Copyright (c) 2024 David Bryant. All Rights Reserved.\n\n";
 
 static const char *usage =
 " Usage:     ADPCM-XQ [-options] infile.wav outfile.wav\n\n"
 " Operation: conversion is performed based on the type of the infile\n"
 "          (either encode 16-bit PCM to 4-bit IMA-ADPCM or decode back)\n\n"
-" Options:  -[0-8] = encode lookahead samples (default = 3)\n"
-"           -bn    = override auto block size, 2^n bytes (n = 8-15)\n"
+" Options:  -[0-16]= encode lookahead samples (default = 3, max = 16)\n"
+"           -b<n>  = override auto block size, 2^n bytes (n = 8-15)\n"
 "           -d     = decode only (fail on WAV file already PCM)\n"
 "           -e     = encode only (fail on WAV file already ADPCM)\n"
-"           -f     = encode flat noise (no dynamic noise shaping)\n"
+"           -f     = encode flat noise (no noise shaping, aka -s0.0)\n"
 "           -h     = display this help message\n"
+"           -n     = measure and report quantization noise\n"
 "           -q     = quiet mode (display errors only)\n"
 "           -r     = raw output (little-endian, no WAV header written)\n"
+"           -s<n>  = override default noise shaping, (-1.0 < n <= 1.0)\n"
 "           -v     = verbose (display lots of info)\n"
+"           -w<n>  = override default 4-bit ADPCM width (2 <= n <= 5)\n"
+"           -x     = exhaustive search (old behavior, very slow at depth)\n"
 "           -y     = overwrite outfile if it exists\n\n"
 " Web:       Visit www.github.com/dbry/adpcm-xq for latest version and info\n\n";
 
 #define ADPCM_FLAG_NOISE_SHAPING    0x1
 #define ADPCM_FLAG_RAW_OUTPUT       0x2
+#define ADPCM_FLAG_MEASURE_NOISE    0x4
 
-static int adpcm_converter (char *infilename, char *outfilename, int flags, int blocksize_pow2, int lookahead);
-static int verbosity = 0, decode_only = 0, encode_only = 0;
+static double strtod_hexfree (const char *nptr, char **endptr);
+static int adpcm_converter (char *infilename, char *outfilename);
+static int verbosity = 0, decode_only = 0, encode_only = 0, flags = ADPCM_FLAG_NOISE_SHAPING;
+static int lookahead = 3, blocksize_pow2 = 0, encode_width_bits = 4;
+static double static_shaping_weight = 0.0;
 
-int main (argc, argv) int argc; char **argv;
+int main (int argc, char **argv)
 {
-    int lookahead = 3, flags = ADPCM_FLAG_NOISE_SHAPING, blocksize_pow2 = 0, overwrite = 0, asked_help = 0;
+    int overwrite = 0, asked_help = 0;
     char *infilename = NULL, *outfilename = NULL;
     FILE *outfile;
 
@@ -70,7 +79,15 @@ int main (argc, argv) int argc; char **argv;
                     case '0': case '1': case '2':
                     case '3': case '4': case '5':
                     case '6': case '7': case '8':
-                        lookahead = **argv - '0';
+                    case '9':
+                        lookahead = (strtol (*argv, argv, 10) & LOOKAHEAD_DEPTH) | (lookahead & LOOKAHEAD_EXHAUSTIVE);
+
+                        if ((lookahead & LOOKAHEAD_DEPTH) > 16) {
+                            fprintf (stderr, "\nlookahead must be 0 to 16!\n");
+                            return -1;
+                        }
+
+                        --*argv;
                         break;
 
                     case 'B': case 'b':
@@ -94,10 +111,15 @@ int main (argc, argv) int argc; char **argv;
 
                     case 'F': case 'f':
                         flags &= ~ADPCM_FLAG_NOISE_SHAPING;
+                        static_shaping_weight = 0.0;
                         break;
 
                     case 'H': case 'h':
                         asked_help = 0;
+                        break;
+
+                    case 'N': case 'n':
+                        flags |= ADPCM_FLAG_MEASURE_NOISE;
                         break;
 
                     case 'Q': case 'q':
@@ -108,8 +130,37 @@ int main (argc, argv) int argc; char **argv;
                         flags |= ADPCM_FLAG_RAW_OUTPUT;
                         break;
 
+                    case 'S': case 's':
+                        static_shaping_weight = (float) strtod_hexfree (++*argv, argv);
+
+                        if (static_shaping_weight <= -1.0 || static_shaping_weight > 1.0) {
+                            fprintf (stderr, "\ninvalid noise shaping value!");
+                            return -1;
+                        }
+
+                        if (static_shaping_weight == 0.0)
+                            flags &= ~ADPCM_FLAG_NOISE_SHAPING;
+
+                        --*argv;
+                        break;
+
                     case 'V': case 'v':
                         verbosity = 1;
+                        break;
+
+                    case 'W': case 'w':
+                        encode_width_bits = strtol (++*argv, argv, 10);
+
+                        if (encode_width_bits < 2 || encode_width_bits > 5) {
+                            fprintf (stderr, "\nencoding width in bits must be 2 to 5!\n");
+                            return -1;
+                        }
+
+                        --*argv;
+                        break;
+
+                    case 'X': case 'x':
+                        lookahead |= LOOKAHEAD_EXHAUSTIVE;
                         break;
 
                     case 'Y': case 'y':
@@ -153,7 +204,31 @@ int main (argc, argv) int argc; char **argv;
         return -1;
     }
 
-    return adpcm_converter (infilename, outfilename, flags, blocksize_pow2, lookahead);
+    return adpcm_converter (infilename, outfilename);
+}
+
+// The C-standard function strtod() also handles hex numbers prefixed
+// with [+-]0[xX]. Unfortunately this causes problems for us in rare
+// cases where a value of zero is specified for one option followed
+// by the 'x' option (e.g., -s0xe). This version of strtod() does not
+// allow hex specification, but otherwise should be identical.
+
+static double strtod_hexfree (const char *nptr, char **endptr)
+{
+    const char *sptr = nptr;
+
+    // skip past any leading whitespace and possibly a sign
+    while (isspace (*sptr)) sptr++;
+    if (*sptr == '+' || *sptr == '-') sptr++;
+
+    // if hex detected ("0x" or "0X"), return 0.0 and end at the X
+    if (*sptr == '0' && tolower (sptr [1]) == 'x') {
+        if (endptr) *endptr = (char *) sptr + 1;
+        return 0.0;
+    }
+
+    // otherwise unmodified strtod() result
+    return strtod (nptr, endptr);
 }
 
 typedef struct {
@@ -198,17 +273,19 @@ typedef struct {
 #define WAVE_FORMAT_IMA_ADPCM   0x11
 #define WAVE_FORMAT_EXTENSIBLE  0xfffe
 
+#define SNAP_NEAREST_POW2(v) { int d = 0; while ((v) & ((v) - 1)) (v) += (d = (~d >> 31 | 1) - d); }
+
 static int write_pcm_wav_header (FILE *outfile, int num_channels, uint32_t num_samples, uint32_t sample_rate);
-static int write_adpcm_wav_header (FILE *outfile, int num_channels, uint32_t num_samples, uint32_t sample_rate, int samples_per_block);
-static int adpcm_decode_data (FILE *infile, FILE *outfile, int num_channels, uint32_t num_samples, int block_size);
-static int adpcm_encode_data (FILE *infile, FILE *outfile, int num_channels, uint32_t num_samples, int samples_per_block, int lookahead, int noise_shaping);
+static int write_adpcm_wav_header (FILE *outfile, int num_channels, int bps, uint32_t num_samples, uint32_t sample_rate, int samples_per_block);
+static int adpcm_decode_data (FILE *infile, FILE *outfile, int num_channels, int bps, uint32_t num_samples, int block_size);
+static int adpcm_encode_data (FILE *infile, FILE *outfile, int num_channels, int bps, uint32_t num_samples, int samples_per_block, int sample_rate);
 static void little_endian_to_native (void *data, char *format);
 static void native_to_little_endian (void *data, char *format);
 
-static int adpcm_converter (char *infilename, char *outfilename, int flags, int blocksize_pow2, int lookahead)
+static int adpcm_converter (char *infilename, char *outfilename)
 {
-    int format = 0, res = 0, bits_per_sample, num_channels;
-    uint32_t fact_samples = 0, num_samples = 0, sample_rate;
+    int format = 0, res = 0, bits_per_sample = 0, num_channels = 0;
+    uint32_t fact_samples = 0, num_samples = 0, sample_rate = 0;
     FILE *infile, *outfile;
     RiffChunkHeader riff_chunk_header;
     ChunkHeader chunk_header;
@@ -279,12 +356,17 @@ static int adpcm_converter (char *infilename, char *outfilename, int flags, int 
                     return -1;
                 }
 
-                if (bits_per_sample != 4)
+                if (verbosity > 0)
+                    fprintf (stderr, "%d-bit ADPCM, %d channels, %d samples/block, %d-byte block alignment\n",
+                        bits_per_sample, WaveHeader.NumChannels, WaveHeader.Samples.SamplesPerBlock, WaveHeader.BlockAlign);
+
+                if (bits_per_sample < 2 || bits_per_sample > 5)
                     supported = 0;
 
-                if (WaveHeader.Samples.SamplesPerBlock != (WaveHeader.BlockAlign - WaveHeader.NumChannels * 4) * (WaveHeader.NumChannels ^ 3) + 1) {
-                    fprintf (stderr, "\"%s\" is not a valid .WAV file!\n", infilename);
-                    return -1;
+                if (WaveHeader.Samples.SamplesPerBlock >
+                    adpcm_block_size_to_sample_count (WaveHeader.BlockAlign, WaveHeader.NumChannels, bits_per_sample)) {
+                        fprintf (stderr, "\"%s\" is not a valid .WAV file!\n", infilename);
+                        return -1;
                 }
             }
             else
@@ -370,8 +452,9 @@ static int adpcm_converter (char *infilename, char *outfilename, int flags, int 
                         fprintf (stderr, "\"%s\" is not a valid .WAV file!\n", infilename);
                         return -1;
                     }
+
                     if (verbosity > 0) fprintf (stderr, "data chunk has %d bytes left over for final ADPCM block\n", leftover_bytes);
-                    samples_last_block = (leftover_bytes - (WaveHeader.NumChannels * 4)) * (WaveHeader.NumChannels ^ 3) + 1;
+                    samples_last_block = ((leftover_bytes - (WaveHeader.NumChannels * 4)) * 8) / (bits_per_sample * WaveHeader.NumChannels) + 1;
                     num_samples += samples_last_block;
                 }
                 else
@@ -431,13 +514,15 @@ static int adpcm_converter (char *infilename, char *outfilename, int flags, int 
         else
             block_size = 256 * num_channels * (sample_rate < 11000 ? 1 : sample_rate / 11000);
 
-        samples_per_block = (block_size - num_channels * 4) * (num_channels ^ 3) + 1;
+        SNAP_NEAREST_POW2 (block_size);     // for "middling" sample rates, snap to nearest power of two
+        block_size = adpcm_align_block_size (block_size, num_channels, encode_width_bits, 0);
+        samples_per_block = adpcm_block_size_to_sample_count (block_size, num_channels, encode_width_bits);
 
         if (verbosity > 0)
             fprintf (stderr, "each %d byte ADPCM block will contain %d samples * %d channels\n",
                 block_size, samples_per_block, num_channels);
 
-        if (!(flags & ADPCM_FLAG_RAW_OUTPUT) && !write_adpcm_wav_header (outfile, num_channels, num_samples, sample_rate, samples_per_block)) {
+        if (!(flags & ADPCM_FLAG_RAW_OUTPUT) && !write_adpcm_wav_header (outfile, num_channels, encode_width_bits, num_samples, sample_rate, samples_per_block)) {
             fprintf (stderr, "can't write header to file \"%s\" !\n", outfilename);
             return -1;
         }
@@ -445,8 +530,7 @@ static int adpcm_converter (char *infilename, char *outfilename, int flags, int 
         if (verbosity >= 0) fprintf (stderr, "encoding PCM file \"%s\" to%sADPCM file \"%s\"...\n",
             infilename, (flags & ADPCM_FLAG_RAW_OUTPUT) ? " raw " : " ", outfilename);
 
-        res = adpcm_encode_data (infile, outfile, num_channels, num_samples, samples_per_block, lookahead,
-            (flags & ADPCM_FLAG_NOISE_SHAPING) ? (sample_rate > 64000 ? NOISE_SHAPING_STATIC : NOISE_SHAPING_DYNAMIC) : NOISE_SHAPING_OFF);
+        res = adpcm_encode_data (infile, outfile, num_channels, encode_width_bits, num_samples, samples_per_block, sample_rate);
     }
     else if (format == WAVE_FORMAT_IMA_ADPCM) {
         if (!(flags & ADPCM_FLAG_RAW_OUTPUT) && !write_pcm_wav_header (outfile, num_channels, num_samples, sample_rate)) {
@@ -457,7 +541,7 @@ static int adpcm_converter (char *infilename, char *outfilename, int flags, int 
         if (verbosity >= 0) fprintf (stderr, "decoding ADPCM file \"%s\" to%sPCM file \"%s\"...\n",
             infilename, (flags & ADPCM_FLAG_RAW_OUTPUT) ? " raw " : " ", outfilename);
 
-        res = adpcm_decode_data (infile, outfile, num_channels, num_samples, WaveHeader.BlockAlign);
+        res = adpcm_decode_data (infile, outfile, num_channels, bits_per_sample, num_samples, WaveHeader.BlockAlign);
     }
 
     fclose (outfile);
@@ -484,13 +568,13 @@ static int write_pcm_wav_header (FILE *outfile, int num_channels, uint32_t num_s
     wavhdr.BlockAlign = bytes_per_sample * num_channels;
     wavhdr.BitsPerSample = 16;
 
-    strncpy (riffhdr.ckID, "RIFF", sizeof (riffhdr.ckID));
-    strncpy (riffhdr.formType, "WAVE", sizeof (riffhdr.formType));
+    memcpy (riffhdr.ckID, "RIFF", sizeof (riffhdr.ckID));
+    memcpy (riffhdr.formType, "WAVE", sizeof (riffhdr.formType));
     riffhdr.ckSize = sizeof (riffhdr) + wavhdrsize + sizeof (datahdr) + total_data_bytes;
-    strncpy (fmthdr.ckID, "fmt ", sizeof (fmthdr.ckID));
+    memcpy (fmthdr.ckID, "fmt ", sizeof (fmthdr.ckID));
     fmthdr.ckSize = wavhdrsize;
 
-    strncpy (datahdr.ckID, "data", sizeof (datahdr.ckID));
+    memcpy (datahdr.ckID, "data", sizeof (datahdr.ckID));
     datahdr.ckSize = total_data_bytes;
 
     // write the RIFF chunks up to just before the data starts
@@ -506,7 +590,7 @@ static int write_pcm_wav_header (FILE *outfile, int num_channels, uint32_t num_s
         fwrite (&datahdr, sizeof (datahdr), 1, outfile);
 }
 
-static int write_adpcm_wav_header (FILE *outfile, int num_channels, uint32_t num_samples, uint32_t sample_rate, int samples_per_block)
+static int write_adpcm_wav_header (FILE *outfile, int num_channels, int bps, uint32_t num_samples, uint32_t sample_rate, int samples_per_block)
 {
     RiffChunkHeader riffhdr;
     ChunkHeader datahdr, fmthdr;
@@ -514,16 +598,13 @@ static int write_adpcm_wav_header (FILE *outfile, int num_channels, uint32_t num
     FactHeader facthdr;
 
     int wavhdrsize = 20;
-    int block_size = (samples_per_block - 1) / (num_channels ^ 3) + (num_channels * 4);
+    int block_size = adpcm_sample_count_to_block_size (samples_per_block, num_channels, bps);
     uint32_t num_blocks = num_samples / samples_per_block;
     int leftover_samples = num_samples % samples_per_block;
     uint32_t total_data_bytes = num_blocks * block_size;
 
-    if (leftover_samples) {
-        int last_block_samples = ((leftover_samples + 6) & ~7) + 1;
-        int last_block_size = (last_block_samples - 1) / (num_channels ^ 3) + (num_channels * 4);
-        total_data_bytes += last_block_size;
-    }
+    if (leftover_samples)
+        total_data_bytes += adpcm_align_block_size (adpcm_sample_count_to_block_size (leftover_samples, num_channels, bps), num_channels, bps, 1);
 
     memset (&wavhdr, 0, sizeof (wavhdr));
 
@@ -532,20 +613,20 @@ static int write_adpcm_wav_header (FILE *outfile, int num_channels, uint32_t num
     wavhdr.SampleRate = sample_rate;
     wavhdr.BytesPerSecond = sample_rate * block_size / samples_per_block;
     wavhdr.BlockAlign = block_size;
-    wavhdr.BitsPerSample = 4;
+    wavhdr.BitsPerSample = bps;
     wavhdr.cbSize = 2;
     wavhdr.Samples.SamplesPerBlock = samples_per_block;
 
-    strncpy (riffhdr.ckID, "RIFF", sizeof (riffhdr.ckID));
-    strncpy (riffhdr.formType, "WAVE", sizeof (riffhdr.formType));
+    memcpy (riffhdr.ckID, "RIFF", sizeof (riffhdr.ckID));
+    memcpy (riffhdr.formType, "WAVE", sizeof (riffhdr.formType));
     riffhdr.ckSize = sizeof (riffhdr) + wavhdrsize + sizeof (facthdr) + sizeof (datahdr) + total_data_bytes;
-    strncpy (fmthdr.ckID, "fmt ", sizeof (fmthdr.ckID));
+    memcpy (fmthdr.ckID, "fmt ", sizeof (fmthdr.ckID));
     fmthdr.ckSize = wavhdrsize;
-    strncpy (facthdr.ckID, "fact", sizeof (facthdr.ckID));
+    memcpy (facthdr.ckID, "fact", sizeof (facthdr.ckID));
     facthdr.TotalSamples = num_samples;
     facthdr.ckSize = 4;
 
-    strncpy (datahdr.ckID, "data", sizeof (datahdr.ckID));
+    memcpy (datahdr.ckID, "data", sizeof (datahdr.ckID));
     datahdr.ckSize = total_data_bytes;
 
     // write the RIFF chunks up to just before the data starts
@@ -563,9 +644,9 @@ static int write_adpcm_wav_header (FILE *outfile, int num_channels, uint32_t num
         fwrite (&datahdr, sizeof (datahdr), 1, outfile);
 }
 
-static int adpcm_decode_data (FILE *infile, FILE *outfile, int num_channels, uint32_t num_samples, int block_size)
+static int adpcm_decode_data (FILE *infile, FILE *outfile, int num_channels, int bits_per_sample, uint32_t num_samples, int block_size)
 {
-    int samples_per_block = (block_size - num_channels * 4) * (num_channels ^ 3) + 1, percent;
+    int samples_per_block = adpcm_block_size_to_sample_count (block_size, num_channels, bits_per_sample), percent;
     void *pcm_block = malloc (samples_per_block * num_channels * 2);
     void *adpcm_block = malloc (block_size);
     uint32_t progress_divider = 0;
@@ -585,10 +666,14 @@ static int adpcm_decode_data (FILE *infile, FILE *outfile, int num_channels, uin
         int this_block_adpcm_samples = samples_per_block;
         int this_block_pcm_samples = samples_per_block;
 
-        if (this_block_adpcm_samples > num_samples) {
-            this_block_adpcm_samples = ((num_samples + 6) & ~7) + 1;
-            block_size = (this_block_adpcm_samples - 1) / (num_channels ^ 3) + (num_channels * 4);
+        if (this_block_adpcm_samples > (int) num_samples) {
+            block_size = adpcm_sample_count_to_block_size (num_samples, num_channels, bits_per_sample);
+            this_block_adpcm_samples = adpcm_block_size_to_sample_count (block_size, num_channels, bits_per_sample);
             this_block_pcm_samples = num_samples;
+
+            if (verbosity > 0)
+                fprintf (stderr, "\rfinal block decodes %d (of %d) samples in %d-byte block\n",
+                    num_samples, this_block_adpcm_samples, block_size);
         }
 
         if (!fread (adpcm_block, block_size, 1, infile)) {
@@ -596,8 +681,8 @@ static int adpcm_decode_data (FILE *infile, FILE *outfile, int num_channels, uin
             return -1;
         }
 
-        if (adpcm_decode_block (pcm_block, adpcm_block, block_size, num_channels) != this_block_adpcm_samples) {
-            fprintf (stderr, "adpcm_decode_block() did not return expected value!\n");
+        if (adpcm_decode_block_ex (pcm_block, adpcm_block, block_size, num_channels, bits_per_sample) != this_block_adpcm_samples) {
+            fprintf (stderr, "adpcm_decode_block_ex() did not return expected value!\n");
             return -1;
         }
 
@@ -637,13 +722,18 @@ static int adpcm_decode_data (FILE *infile, FILE *outfile, int num_channels, uin
     return 0;
 }
 
-static int adpcm_encode_data (FILE *infile, FILE *outfile, int num_channels, uint32_t num_samples, int samples_per_block, int lookahead, int noise_shaping)
+static int adpcm_encode_data (FILE *infile, FILE *outfile, int num_channels, int bps, uint32_t num_samples, int samples_per_block, int sample_rate)
 {
-    int block_size = (samples_per_block - 1) / (num_channels ^ 3) + (num_channels * 4), percent;
+    int block_size = adpcm_sample_count_to_block_size (samples_per_block, num_channels, bps), percent, noise_shaping;
     int16_t *pcm_block = malloc (samples_per_block * num_channels * 2);
     void *adpcm_block = malloc (block_size);
     uint32_t progress_divider = 0;
     void *adpcm_cnxt = NULL;
+
+    double rms_noise_total [2] = { 0.0, 0.0 };
+    double rms_noise_peak [2] = { 0.0, 0.0 };
+    int32_t max_error [2] = { 0, 0 };
+    uint32_t noise_samples = 0;
 
     if (!pcm_block || !adpcm_block) {
         fprintf (stderr, "could not allocate memory for buffers!\n");
@@ -656,15 +746,42 @@ static int adpcm_encode_data (FILE *infile, FILE *outfile, int num_channels, uin
         fflush (stderr);
     }
 
+    if (flags & ADPCM_FLAG_NOISE_SHAPING) {
+        if (static_shaping_weight != 0.0)
+            noise_shaping = NOISE_SHAPING_STATIC;
+        else if (sample_rate > 64000) {
+            noise_shaping = NOISE_SHAPING_STATIC;
+            static_shaping_weight = 1.0;
+        }
+        else
+            noise_shaping = NOISE_SHAPING_DYNAMIC;
+    }
+    else
+        noise_shaping = NOISE_SHAPING_OFF;
+
+    adpcm_cnxt = adpcm_create_context (num_channels, sample_rate, lookahead, noise_shaping);
+
+    if (!adpcm_cnxt) {
+        fprintf (stderr, "could not create ADPCM context!\n");
+        return -1;
+    }
+
+    if (noise_shaping == NOISE_SHAPING_STATIC)
+        adpcm_set_shaping_weight (adpcm_cnxt, static_shaping_weight);
+
     while (num_samples) {
         int this_block_adpcm_samples = samples_per_block;
         int this_block_pcm_samples = samples_per_block;
         size_t num_bytes;
 
-        if (this_block_pcm_samples > num_samples) {
-            this_block_adpcm_samples = ((num_samples + 6) & ~7) + 1;
-            block_size = (this_block_adpcm_samples - 1) / (num_channels ^ 3) + (num_channels * 4);
+        if (this_block_pcm_samples > (int) num_samples) {
+            block_size = adpcm_align_block_size (adpcm_sample_count_to_block_size (num_samples, num_channels, bps), num_channels, bps, 1);
+            this_block_adpcm_samples = adpcm_block_size_to_sample_count (block_size, num_channels, bps);
             this_block_pcm_samples = num_samples;
+
+            if (verbosity > 0)
+                fprintf (stderr, "\rfinal block encodes %d (of %d) samples in %d-byte block\n",
+                    num_samples, this_block_adpcm_samples, block_size);
         }
 
         if (!fread (pcm_block, this_block_pcm_samples * num_channels * 2, 1, infile)) {
@@ -694,36 +811,52 @@ static int adpcm_encode_data (FILE *infile, FILE *outfile, int num_channels, uin
                 *dst++ = *src++;
         }
 
-        // if this is the first block, compute a decaying average (in reverse) so that we can let the
-        // encoder know what kind of initial deltas to expect (helps initializing index)
+        adpcm_encode_block_ex (adpcm_cnxt, adpcm_block, &num_bytes, pcm_block, this_block_adpcm_samples, bps);
 
-        if (!adpcm_cnxt) {
-            int32_t average_deltas [2];
+        if ((int) num_bytes != block_size) {
+            fprintf (stderr, "\radpcm_encode_block_ex() did not return expected value (expected %d, got %d)!\n", block_size, (int) num_bytes);
+            return -1;
+        }
+
+        if (flags & ADPCM_FLAG_MEASURE_NOISE) {
+            int16_t *pcm_decoded = malloc (samples_per_block * num_channels * 2);
+            double rms_noise [2] = { 0.0, 0.0 };
             int i;
 
-            average_deltas [0] = average_deltas [1] = 0;
+            if (adpcm_decode_block_ex (pcm_decoded, adpcm_block, block_size, num_channels, bps) != this_block_adpcm_samples) {
+                fprintf (stderr, "\radpcm_decode_block_ex() did not return expected value!\n");
+                return -1;
+            }
 
-            for (i = this_block_adpcm_samples * num_channels; i -= num_channels;) {
-                average_deltas [0] -= average_deltas [0] >> 3;
-                average_deltas [0] += abs ((int32_t) pcm_block [i] - pcm_block [i - num_channels]);
+            for (i = 0; i < this_block_pcm_samples * num_channels; i += num_channels) {
+                int32_t error = abs (pcm_block [i] - pcm_decoded [i]);
+
+                if (error > max_error [0])
+                    max_error [0] = error;
+
+                rms_noise [0] += (double) error * error;
 
                 if (num_channels == 2) {
-                    average_deltas [1] -= average_deltas [1] >> 3;
-                    average_deltas [1] += abs ((int32_t) pcm_block [i-1] - pcm_block [i+1]);
+                    error = abs (pcm_block [i+1] - pcm_decoded [i+1]);
+
+                    if (error > max_error [1])
+                        max_error [1] = error;
+
+                    rms_noise [1] += (double) error * error;
                 }
             }
 
-            average_deltas [0] >>= 3;
-            average_deltas [1] >>= 3;
+            noise_samples += this_block_pcm_samples;
+            rms_noise_total [0] += rms_noise [0];
+            rms_noise_total [1] += rms_noise [1];
 
-            adpcm_cnxt = adpcm_create_context (num_channels, lookahead, noise_shaping, average_deltas);
-        }
+            if (rms_noise [0] / this_block_pcm_samples > rms_noise_peak [0])
+                rms_noise_peak [0] = rms_noise [0] / this_block_pcm_samples;
 
-        adpcm_encode_block (adpcm_cnxt, adpcm_block, &num_bytes, pcm_block, this_block_adpcm_samples);
+            if (rms_noise [1] / this_block_pcm_samples > rms_noise_peak [1])
+                rms_noise_peak [1] = rms_noise [1] / this_block_pcm_samples;
 
-        if (num_bytes != block_size) {
-            fprintf (stderr, "\radpcm_encode_block() did not return expected value (expected %d, got %d)!\n", block_size, (int) num_bytes);
-            return -1;
+            free (pcm_decoded);
         }
 
         if (!fwrite (adpcm_block, block_size, 1, outfile)) {
@@ -746,9 +879,32 @@ static int adpcm_encode_data (FILE *infile, FILE *outfile, int num_channels, uin
     if (verbosity >= 0)
         fprintf (stderr, "\r...completed successfully\n");
 
-    if (adpcm_cnxt)
-        adpcm_free_context (adpcm_cnxt);
+    if (flags & ADPCM_FLAG_MEASURE_NOISE) {
+        double full_scale_rms = 32768.0 * 32767.0 * 0.5;
 
+        if (num_channels == 2) {
+            rms_noise_total [0] /= noise_samples * full_scale_rms;
+            rms_noise_total [1] /= noise_samples * full_scale_rms;
+            rms_noise_peak [0] /= full_scale_rms;
+            rms_noise_peak [1] /= full_scale_rms;
+
+            fprintf (stderr, "\n         Channel:    left      right \n");
+            fprintf (stderr, "---------------------------------------\n");
+            fprintf (stderr, "Max Sample Error:  %6ld     %6ld\n", (long) max_error [0], (long) max_error [1]);
+            fprintf (stderr, " RMS Total Noise:  %6.2f dB  %6.2f dB\n", log10 (rms_noise_total [0]) * 10.0, log10 (rms_noise_total [1]) * 10.0);
+            fprintf (stderr, "  RMS Peak Noise:  %6.2f dB  %6.2f dB\n\n", log10 (rms_noise_peak [0]) * 10.0, log10 (rms_noise_peak [1]) * 10.0);
+        }
+        else {
+            rms_noise_total [0] /= noise_samples * full_scale_rms;
+            rms_noise_peak [0] /= full_scale_rms;
+
+            fprintf (stderr, "\nMax Sample Error:  %6ld\n", (long) max_error [0]);
+            fprintf (stderr, " RMS Total Noise:  %6.2f dB\n", log10 (rms_noise_total [0]) * 10.0);
+            fprintf (stderr, "  RMS Peak Noise:  %6.2f dB\n\n", log10 (rms_noise_peak [0]) * 10.0);
+        }
+    }
+
+    adpcm_free_context (adpcm_cnxt);
     free (adpcm_block);
     free (pcm_block);
     return 0;
